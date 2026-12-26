@@ -25,6 +25,8 @@ if (!officialReleaseCertSha256.isEmpty() && !(officialReleaseCertSha256 ==~ /[0-
 }
 def hostPython = providers.gradleProperty('m7a.hostPython')
 def wheelhouse = providers.gradleProperty('m7a.wheelhouse').getOrElse('build/wheelhouse')
+def ncnnVulkanDir = providers.gradleProperty('m7a.ncnnVulkanDir')
+    .getOrElse(file('build/ncnn-vulkan/ncnn-20261020-android-vulkan').absolutePath)
 def shizukuVersion = '13.1.5'
 def repo = rootProject.file('..')
 layout.buildDirectory.set(layout.projectDirectory.dir("build/$abi"))
@@ -59,6 +61,14 @@ android {
         buildConfigField 'String', 'OFFICIAL_RELEASE_CERT_SHA256', "\"${officialReleaseCertSha256}\""
         ndk {
             abiFilters.addAll(abi == 'universal' ? supportedAbis : [abi])
+        }
+        externalNativeBuild {
+            cmake {
+                arguments(
+                    '-DANDROID_STL=c++_static',
+                    "-DM7A_NCNN_VULKAN_DIR=${ncnnVulkanDir}",
+                )
+            }
         }
     }
     buildFeatures {
@@ -132,6 +142,10 @@ def stage = tasks.register('stageProjectAssets', Zip) {
         into 'assets/model/ocr'
         include '*.ncnn.param', '*.ncnn.bin'
     }
+    from(file('src/main/yolo-models')) {
+        into 'assets/model'
+        include '*.ncnn.param', '*.ncnn.bin'
+    }
     from(repo) {
         include 'LICENSE', 'README.md'
         include 'module/config/__init__.py', 'module/config/config.py', 'module/config/platform.py', 'module/config/game_hotkeys.py'
@@ -201,8 +215,18 @@ def stage = tasks.register('stageProjectAssets', Zip) {
         include 'assets/images/zh_CN/synthesis/synthesis_button.png', 'assets/images/zh_CN/universe/*.png'
     }
 }
+def prepareNcnnVulkan = tasks.register('prepareNcnnVulkan', Exec) {
+    workingDir projectDir
+    def ncnnRoot = file(ncnnVulkanDir).parentFile
+    commandLine hostPython.getOrElse('python3'), 'prepare_ncnn_vulkan.py', ncnnRoot.absolutePath, '--abi', abi
+}
 tasks.named('preBuild') {
-    dependsOn stage
+    dependsOn stage, prepareNcnnVulkan
+}
+tasks.configureEach {
+    if (name.startsWith('configureCMake') || name.startsWith('buildCMake')) {
+        dependsOn prepareNcnnVulkan
+    }
 }
 
 def stageDemoChangelog = tasks.register('stageDemoChangelog', Sync) {

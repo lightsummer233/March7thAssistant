@@ -1,6 +1,20 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(m7a_launcher C)
+project(m7a_launcher C CXX)
 
 add_executable(m7a_launcher launcher.c)
 set_target_properties(m7a_launcher PROPERTIES OUTPUT_NAME "libm7a_launcher.so")
 target_compile_options(m7a_launcher PRIVATE -Wall -Wextra -Werror)
+
+set(M7A_NCNN_VULKAN_DIR "" CACHE PATH "Path to extracted ncnn-android-vulkan SDK root")
+if(M7A_NCNN_VULKAN_DIR AND EXISTS "${M7A_NCNN_VULKAN_DIR}/${ANDROID_ABI}/lib/cmake/ncnn/ncnnConfig.cmake")
+    set(ncnn_DIR "${M7A_NCNN_VULKAN_DIR}/${ANDROID_ABI}/lib/cmake/ncnn")
+    find_package(ncnn REQUIRED)
+
+    add_library(m7a_ncnn_gpu SHARED ncnn_gpu_bridge.cpp)
+    target_compile_features(m7a_ncnn_gpu PRIVATE cxx_std_17)
+    target_compile_options(m7a_ncnn_gpu PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fvisibility=hidden)
+    target_link_libraries(m7a_ncnn_gpu PRIVATE ncnn)
+    target_link_options(m7a_ncnn_gpu PRIVATE -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL)
+else()
+    message(FATAL_ERROR "Missing ncnn-android-vulkan SDK for ABI ${ANDROID_ABI} at: ${M7A_NCNN_VULKAN_DIR}")
+endif()
