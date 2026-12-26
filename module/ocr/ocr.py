@@ -36,7 +36,8 @@ OCR_MODE_ONNX_DML = "onnx_dml"
 OCR_MODE_CPU = "cpu"
 OCR_MODE_OPENVINO_CPU = "openvino_cpu"
 OCR_MODE_ONNX_CPU = "onnx_cpu"
-# Android 端 NCNN CPU 推理模式（不暴露到桌面端配置枚举）
+# Android 端 NCNN 推理模式（不暴露到桌面端配置枚举）
+OCR_MODE_NCNN_GPU = "ncnn_gpu"
 OCR_MODE_NCNN_CPU = "ncnn_cpu"
 
 OCR_MODE_CHOICES = {
@@ -60,12 +61,25 @@ class OCR:
         self._selected_mode = OCR_MODE_AUTO  # 配置中的 OCR 模式
         self._resolved_mode = OCR_MODE_AUTO  # 实际生效的 OCR 模式（可能因环境回退）
         self._using_ncnn = False  # 当前是否使用 NCNN 引擎（Android）
+        self._using_ncnn_gpu = False  # 当前是否使用 NCNN Vulkan GPU 引擎（Android）
         self._ncnn_fallback = False  # 是否已从 NCNN 降级到 ONNXRuntime
+        self._ncnn_gpu_fallback = False  # 是否已从 NCNN GPU 降级到 NCNN CPU / ORT
         self._last_runtime_params = None  # 保留最近一次传入的 runtime_params，供运行时降级复用
         self._next_memory_check = None  # 仅监测原计划使用 OpenVINO 的会话，包括降级后
+        self._last_ncnn_config = None  # 保留最近一次传入的 ncnn_config，供 GPU->CPU 运行时降级复用
+        self._gpu_device_name = ""  # NCNN Vulkan GPU 设备名
         self._cfg = None  # 配置对象引用，延迟获取避免循环导入
         self.ocr_time = 0.0
         self.ocr_count = 0
+        self.ocr_det_time = 0.0
+        self.ocr_det_count = 0
+        self.ocr_rec_time = 0.0
+        self.ocr_rec_count = 0
+        self.ocr_rec_boxes = 0
+        self._call_det_time = 0.0
+        self._call_rec_time = 0.0
+        self._call_rec_boxes = 0
+        self._stage_timing_info_interval = 20  # Android 下前 3 次及每 20 次输出一次 Det/Rec 分项耗时 INFO
         self._periodic_gc_interval = OCR_PERIODIC_FULL_GC_INTERVAL
         self._slow_count = 0  # DML 连续慢速计数，达到阈值才降级
         self._slow_threshold = OCR_SLOW_THRESHOLD  # 单次慢速阈值（秒），可被配置覆盖
@@ -632,12 +646,105 @@ class OCR:
 
         return prefer_engine, use_dml, resolve_mode_for_engine(prefer_engine, use_dml_flag=use_dml)
 
+    def _install_stage_timers(self, engine):
+        """包装 text_det 与 text_rec 以记录单次与累计的 Det/Rec 分项耗时。"""
+        if engine is None or getattr(engine, "_m7a_stage_timers_installed", False):
+            return
+
+        ocr_self = self
+        installed = False
+        text_det = getattr(engine, "text_det", None)
+        if text_det is not None and callable(text_det):
+            class _TimedDet:
+                def __init__(self, wrapped):
+                    self._wrapped = wrapped
+
+                def __call__(self, *args, **kwargs):
+                    started = time.monotonic()
+                    try:
+                        return self._wrapped(*args, **kwargs)
+                    finally:
+                        dt = time.monotonic() - started
+                        ocr_self._call_det_time += dt
+                        ocr_self.ocr_det_time += dt
+                        ocr_self.ocr_det_count += 1
+
+                def __getattr__(self, name):
+                    return getattr(self._wrapped, name)
+
+            try:
+                engine.text_det = _TimedDet(text_det)
+                installed = True
+            except (AttributeError, TypeError):
+                pass
+
+        text_rec = getattr(engine, "text_rec", None)
+        if text_rec is not None and callable(text_rec):
+            class _TimedRec:
+                def __init__(self, wrapped):
+                    self._wrapped = wrapped
+
+                @staticmethod
+                def _count_boxes(rec_input):
+                    # RapidOCR 3.8.1 传入的是 TextRecInput(img=[...])，也兼容直接传 list/ndarray
+                    imgs = getattr(rec_input, "img", rec_input)
+                    if imgs is None:
+                        return 0
+                    if isinstance(imgs, (list, tuple)):
+                        return len(imgs)
+                    return 1
+
+                def __call__(self, *args, **kwargs):
+                    started = time.monotonic()
+                    rec_input = args[0] if args else kwargs.get("args", kwargs.get("img_list"))
+                    boxes = self._count_boxes(rec_input)
+                    try:
+                        return self._wrapped(*args, **kwargs)
+                    finally:
+                        dt = time.monotonic() - started
+                        ocr_self._call_rec_time += dt
+                        ocr_self._call_rec_boxes += boxes
+                        ocr_self.ocr_rec_time += dt
+                        ocr_self.ocr_rec_count += 1
+                        ocr_self.ocr_rec_boxes += boxes
+
+                def __getattr__(self, name):
+                    return getattr(self._wrapped, name)
+
+            try:
+                engine.text_rec = _TimedRec(text_rec)
+                installed = True
+            except (AttributeError, TypeError):
+                pass
+
+        if installed:
+            try:
+                engine._m7a_stage_timers_installed = True
+            except (AttributeError, TypeError):
+                pass
+
+    def reset_timing_stats(self):
+        """重置累计 OCR 总耗时与 Det/Rec 分项耗时统计。"""
+        self.ocr_time = 0.0
+        self.ocr_count = 0
+        self.ocr_det_time = 0.0
+        self.ocr_det_count = 0
+        self.ocr_rec_time = 0.0
+        self.ocr_rec_count = 0
+        self.ocr_rec_boxes = 0
+
     def _try_init_ncnn(self, base_params, ncnn_config):
-        """尝试按 ncnn_config 初始化 Android NCNN OCR；任何异常或探测拦截均返回 None 以便回退 ORT。"""
+        """尝试按 ncnn_config 初始化 Android NCNN OCR（支持 GPU Vulkan / CPU）；失败返回 None 以便回退。"""
         from module.ocr.ncnn_engine import NcnnProbeGuard, build_ncnn_rapidocr
+
+        use_vulkan = bool(ncnn_config.get("use_vulkan", False))
+        mode_label = "NCNN GPU(Vulkan)" if use_vulkan else "NCNN CPU"
+        fallback_label = "NCNN CPU" if (use_vulkan and ncnn_config.get("fallback_to_ncnn_cpu", True)) else "ONNXRuntime(CPU)"
 
         probe_path = ncnn_config.get("probe_path")
         probe_key = ncnn_config.get("probe_key")
+        if probe_key and use_vulkan and ":vulkan" not in str(probe_key):
+            probe_key = f"{probe_key}:vulkan"
         guard = NcnnProbeGuard(probe_path, probe_key) if probe_path and probe_key else None
         need_probe = True
         if guard is not None:
@@ -663,7 +770,7 @@ class OCR:
         except Exception as exc:
             if guard is not None:
                 guard.mark_python_failure(str(exc))
-            self.logger.warning(f"NCNN 初始化失败，已自动回退到 ONNXRuntime(CPU)：{exc}")
+            self.logger.warning(f"{mode_label} 初始化失败，已自动回退到 {fallback_label}：{exc}")
             return None
 
     def instance_ocr(self, log_level: str = "error", force_cpu: bool = False, force_onnx: bool = False,
@@ -675,6 +782,8 @@ class OCR:
                 start_time = time.monotonic()
                 if runtime_params is not None:
                     self._last_runtime_params = runtime_params
+                if ncnn_config is not None:
+                    self._last_ncnn_config = dict(ncnn_config)
                 self._selected_mode = self._get_selected_mode()
                 self._load_thresholds()
 
@@ -684,17 +793,37 @@ class OCR:
                         "Global.min_height": 155,
                         "Global.log_level": log_level,
                     }
-                    ncnn_engine = self._try_init_ncnn(ncnn_base_params, ncnn_config)
+                    effective_ncnn_cfg = dict(ncnn_config)
+                    if force_cpu or getattr(self, "_ncnn_gpu_fallback", False):
+                        effective_ncnn_cfg["use_vulkan"] = False
+
+                    ncnn_engine = self._try_init_ncnn(ncnn_base_params, effective_ncnn_cfg)
+                    if ncnn_engine is None and effective_ncnn_cfg.get("use_vulkan", False) and effective_ncnn_cfg.get("fallback_to_ncnn_cpu", True):
+                        self._ncnn_gpu_fallback = True
+                        cpu_ncnn_cfg = dict(effective_ncnn_cfg)
+                        cpu_ncnn_cfg["use_vulkan"] = False
+                        ncnn_engine = self._try_init_ncnn(ncnn_base_params, cpu_ncnn_cfg)
+
                     if ncnn_engine is not None:
                         self.ocr = ncnn_engine
+                        self._install_stage_timers(self.ocr)
                         self._use_dml = False
                         self._next_memory_check = None
                         self._using_ncnn = True
-                        self._resolved_mode = OCR_MODE_NCNN_CPU
+                        self._using_ncnn_gpu = bool(getattr(ncnn_engine, "using_vulkan", False))
+                        self._gpu_device_name = str(getattr(ncnn_engine, "gpu_device_name", "") or "")
+                        self._resolved_mode = OCR_MODE_NCNN_GPU if self._using_ncnn_gpu else OCR_MODE_NCNN_CPU
                         elapsed_time = time.monotonic() - start_time
-                        self.logger.debug(
-                            f"初始化OCR完成（NCNN CPU，threads={getattr(ncnn_engine, 'num_threads', '?')}），耗时: {elapsed_time:.2f} 秒"
-                        )
+                        if self._using_ncnn_gpu:
+                            gpu_desc = f" [{self._gpu_device_name}]" if self._gpu_device_name else ""
+                            fp16_desc = "FP16存储" if getattr(ncnn_engine, "use_fp16_storage", False) else "FP32"
+                            self.logger.debug(
+                                f"初始化OCR完成（NCNN GPU{gpu_desc}，{fp16_desc}，threads={getattr(ncnn_engine, 'num_threads', '?')}），耗时: {elapsed_time:.2f} 秒"
+                            )
+                        else:
+                            self.logger.debug(
+                                f"初始化OCR完成（NCNN CPU，threads={getattr(ncnn_engine, 'num_threads', '?')}），耗时: {elapsed_time:.2f} 秒"
+                            )
                         atexit.register(self.exit_ocr)
                         return
                     self._ncnn_fallback = True
@@ -702,6 +831,8 @@ class OCR:
 
                 from rapidocr import EngineType, LangDet, ModelType, OCRVersion, RapidOCR
                 self._using_ncnn = False
+                self._using_ncnn_gpu = False
+                self._gpu_device_name = ""
                 prefer_engine, use_dml, resolved_mode = self._resolve_engine(
                     self._selected_mode,
                     force_cpu=force_cpu,
@@ -777,6 +908,7 @@ class OCR:
                         self.ocr = RapidOCR(params=params)
                     else:
                         raise
+                self._install_stage_timers(self.ocr)
 
                 self.logger.debug("初始化OCR完成")
                 elapsed_time = time.monotonic() - start_time
@@ -821,6 +953,8 @@ class OCR:
         """退出OCR实例，清理资源"""
         self._slow_count = 0  # 连续慢速计数以单次实例生命周期为界，重建后重新累计
         self._using_ncnn = False
+        self._using_ncnn_gpu = False
+        self._gpu_device_name = ""
         if self.ocr is not None:
             try:
                 close_fn = getattr(self.ocr, "close", None)
@@ -834,9 +968,12 @@ class OCR:
 
             if self.ocr_count > 0:
                 avg_time = self.ocr_time / self.ocr_count
-                self.logger.debug(f"共执行 {self.ocr_count} 次 OCR，平均用时 {avg_time:.2f} 秒")
-                self.ocr_time = 0.0
-                self.ocr_count = 0
+                self.logger.debug(
+                    f"共执行 {self.ocr_count} 次 OCR，平均用时 {avg_time:.2f} 秒"
+                    f"（Det 共 {self.ocr_det_time:.2f}s / {self.ocr_det_count} 次，"
+                    f"Rec 共 {self.ocr_rec_time:.2f}s / {self.ocr_rec_boxes} 框）"
+                )
+                self.reset_timing_stats()
 
     def convert_format(self, result):
         """转换OCR结果格式，返回统一的数据格式"""
@@ -890,7 +1027,10 @@ class OCR:
             last_error = None
             for attempt in range(max_retries):
                 try:
-                    # 记录开始时间，用于检测 DML 是否过慢
+                    # 记录开始时间，用于检测 DML 是否过慢及统计 Det/Rec 分项耗时
+                    self._call_det_time = 0.0
+                    self._call_rec_time = 0.0
+                    self._call_rec_boxes = 0
                     start_time = time.monotonic()
                     thread_time = getattr(time, "thread_time", None)
                     cpu_start = thread_time() if callable(thread_time) else None
@@ -902,17 +1042,36 @@ class OCR:
                     finished_at = time.monotonic()
                     elapsed_time = finished_at - start_time
                     cpu_elapsed = max(0.0, thread_time() - cpu_start) if cpu_start is not None else None
-                    # self.logger.debug(f"OCR执行耗时: {elapsed_time:.2f} 秒")
+                    det_elapsed = self._call_det_time
+                    rec_elapsed = self._call_rec_time
+                    rec_boxes = self._call_rec_boxes
                     self.ocr_time += elapsed_time
                     self.ocr_count += 1
 
-                    # 非 DML 引擎（如 Android/CPU 的 onnx_cpu、openvino_cpu）出现单次长卡顿时输出诊断日志
+                    mode_name = getattr(self, "_resolved_mode", "unknown")
+                    img_shape = self._describe_image_shape(img)
+                    cpu_diagnostic = f"{cpu_elapsed:.2f}s" if cpu_elapsed is not None else "不可用"
+                    stage_detail = f"Det={det_elapsed:.2f}s，Rec={rec_elapsed:.2f}s/{rec_boxes}框"
+
+                    self.logger.debug(
+                        f"OCR 分项耗时：总={elapsed_time:.2f}s（{stage_detail}，"
+                        f"线程CPU={cpu_diagnostic}，引擎={mode_name}，尺寸={img_shape}）"
+                    )
+
+                    # 非 DML 引擎（如 Android/CPU 的 ncnn_gpu、ncnn_cpu、onnx_cpu、openvino_cpu）
+                    # 出现单次长卡顿时输出带 Det/Rec 分项的诊断警告
                     if not self._use_dml and elapsed_time >= self._slow_threshold:
-                        cpu_diagnostic = f"{cpu_elapsed:.2f}s" if cpu_elapsed is not None else "不可用"
                         self.logger.warning(
-                            f"OCR 推理耗时较长：{elapsed_time:.2f}s（线程CPU={cpu_diagnostic}，"
-                            f"引擎={getattr(self, '_resolved_mode', 'unknown')}，"
-                            f"尺寸={self._describe_image_shape(img)}）"
+                            f"OCR 推理耗时较长：{elapsed_time:.2f}s（{stage_detail}，"
+                            f"线程CPU={cpu_diagnostic}，引擎={mode_name}，尺寸={img_shape}）"
+                        )
+                    elif (sys.platform == "android" or hasattr(sys, "getandroidapilevel")) and (
+                        self.ocr_count <= 3
+                        or (self._stage_timing_info_interval > 0 and self.ocr_count % self._stage_timing_info_interval == 0)
+                    ):
+                        self.logger.info(
+                            f"OCR 耗时采样（第 {self.ocr_count} 次，引擎={mode_name}，尺寸={img_shape}）："
+                            f"总={elapsed_time:.2f}s（{stage_detail}，线程CPU={cpu_diagnostic}）"
                         )
 
                     # 检测 DML 是否过慢：第 1 次容忍预热残余的冷启动，第 2 次确认
@@ -967,7 +1126,29 @@ class OCR:
                             except Exception as cpu_e:
                                 self.logger.error(f"CPU 模式仍然失败: {cpu_e}")
                                 raise
-                    # NCNN 执行失败时降级到 ONNXRuntime
+                    # NCNN GPU 执行失败时优先降级到 NCNN CPU，再失败才降级到 ONNXRuntime
+                    if getattr(self, "_using_ncnn_gpu", False) and not getattr(self, "_ncnn_gpu_fallback", False):
+                        self.logger.warning(f"NCNN GPU 执行失败: {e}，尝试降级到 NCNN(CPU)...")
+                        self._ncnn_gpu_fallback = True
+                        self.exit_ocr()
+                        last_ncnn_cfg = getattr(self, "_last_ncnn_config", None)
+                        cpu_cfg = {**last_ncnn_cfg, "use_vulkan": False} if isinstance(last_ncnn_cfg, dict) else None
+                        self.instance_ocr(
+                            force_cpu=True,
+                            force_onnx=(cpu_cfg is None),
+                            runtime_params=getattr(self, "_last_runtime_params", None),
+                            ncnn_config=cpu_cfg,
+                        )
+                        try:
+                            original_dict = self._infer(img, recognition_only)
+                            self.logger.info(f"已切换到 {self._resolved_mode} 模式")
+                            results = self.replace_strings(original_dict)
+                            self._maybe_collect_garbage()
+                            return results
+                        except Exception as fallback_e:
+                            self.logger.error(f"{self._resolved_mode} 模式仍然失败: {fallback_e}")
+                            raise
+                    # NCNN CPU 执行失败时降级到 ONNXRuntime
                     if getattr(self, "_using_ncnn", False) and not getattr(self, "_ncnn_fallback", False):
                         self.logger.warning(f"NCNN 执行失败: {e}，尝试降级到 ONNXRuntime(CPU)...")
                         self._ncnn_fallback = True

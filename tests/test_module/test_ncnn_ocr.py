@@ -457,3 +457,125 @@ def test_bundled_ncnn_models_match_android_task_sha256():
     for key, (filename, expected) in android_task._NCNN_MODELS.items():
         path = model_dir / filename
         android_task._verify_sha256(path, expected, f"NCNN 模型 {key}")
+
+
+class TestNcnnVulkanAndYolo:
+    def test_topk_yolo_postprocess_selects_highest_scores(self):
+        from module.ocr.ncnn_engine import topk_yolo_postprocess
+
+        raw = np.zeros((10, 6), dtype=np.float32)
+        raw[3] = [10, 20, 30, 40, 0.91, 0.12]
+        raw[7] = [100, 120, 200, 220, 0.05, 0.87]
+        out = topk_yolo_postprocess(raw, k=5)
+        assert out.shape == (1, 5, 6)
+        assert np.allclose(out[0, 0, :4], [10, 20, 30, 40])
+        assert pytest.approx(out[0, 0, 4], abs=1e-6) == 0.91
+        assert out[0, 0, 5] == 0.0
+        assert np.allclose(out[0, 1, :4], [100, 120, 200, 220])
+        assert pytest.approx(out[0, 1, 4], abs=1e-6) == 0.87
+        assert out[0, 1, 5] == 1.0
+
+    def test_ncnn_vulkan_session_with_fake_bridge(self, tmp_path):
+        import ctypes
+        from module.ocr.ncnn_engine import NcnnVulkanSession
+
+        param = tmp_path / "m.ncnn.param"
+        bin_f = tmp_path / "m.ncnn.bin"
+        param.write_text("7767517\n", encoding="ascii")
+        bin_f.write_bytes(b"\x00\x01")
+
+        out_buf = (ctypes.c_float * 4)(1.0, 2.0, 3.0, 4.0)
+        calls = {}
+
+        class FakeBridge:
+            def m7a_ncnn_gpu_probe(self, name_buf, buf_len):
+                name_buf.value = b"Adreno (TM) 840"
+                return 1
+
+            def m7a_ncnn_gpu_supports_fp16(self):
+                return 3  # packed + storage
+
+            def m7a_ncnn_session_create(self, p, b, use_vk, threads, fp16_s, fp16_a, err, err_len):
+                calls["create"] = (use_vk, threads, fp16_s, fp16_a)
+                return 0x1234
+
+            def m7a_ncnn_session_run(self, h, in_n, out_n, data, c, hh, w, out_p, ndim_p, dims, err, err_len):
+                calls["run"] = (h, c, hh, w)
+                ptr = ctypes.cast(out_buf, ctypes.POINTER(ctypes.c_float))
+                ctypes.memmove(ctypes.addressof(out_p._obj), ctypes.byref(ptr), ctypes.sizeof(ptr))
+                ndim_p._obj.value = 2
+                dims[0] = 2
+                dims[1] = 2
+                return 0
+
+            def m7a_ncnn_session_clear_allocators(self, h, clear_vk):
+                calls["clear"] = (h, clear_vk)
+
+            def m7a_ncnn_session_destroy(self, h):
+                calls["destroy"] = h
+
+        sess = NcnnVulkanSession(param, bin_f, use_vulkan=True, num_threads=4, expected_ndim=4, bridge=FakeBridge())
+        assert sess.gpu_device_name == "Adreno (TM) 840"
+        assert sess.use_fp16_storage is True
+        assert calls["create"] == (1, 4, 1, 0)
+        res = sess(np.zeros((1, 3, 2, 2), dtype=np.float32))
+        assert res.shape == (1, 1, 2, 2)
+        assert np.allclose(res.ravel(), [1.0, 2.0, 3.0, 4.0])
+        assert calls["clear"] == (0x1234, 0)
+        sess.close()
+        assert calls["destroy"] == 0x1234
+
+    def test_ocr_gpu_falls_back_to_ncnn_cpu_and_records_det_rec_timings(self, monkeypatch):
+        import module.ocr.ncnn_engine as ncnn_engine
+        from module.ocr.ocr import OCR_MODE_NCNN_CPU, OCR_MODE_NCNN_GPU
+
+        calls = []
+
+        class FakeNcnnEngine:
+            num_threads = 4
+            using_vulkan = False
+            gpu_device_name = ""
+
+            def __init__(self):
+                self.text_det = lambda img: (np.zeros((1, 4, 2)), 0.01)
+                self.text_rec = lambda req: (["测试"] * len(req.img), [0.99] * len(req.img))
+
+            def warmup_and_verify(self):
+                pass
+
+            def close(self):
+                pass
+
+            def __call__(self, img):
+                self.text_det(img)
+                self.text_rec(SimpleNamespace(img=[img, img, img]))
+                return SimpleNamespace(to_json=lambda: [{"box": [[0, 0], [10, 0], [10, 10], [0, 10]], "txt": "测试", "score": 0.99}])
+
+        def fake_build(params, cfg):
+            calls.append(bool(cfg.get("use_vulkan")))
+            if cfg.get("use_vulkan"):
+                raise NcnnRuntimeError("no vulkan")
+            return FakeNcnnEngine()
+
+        monkeypatch.setattr(ncnn_engine, "build_ncnn_rapidocr", fake_build)
+        logger = MagicMock()
+        ocr = OCR(logger=logger)
+        ocr.instance_ocr(ncnn_config={"use_vulkan": True, "fallback_to_ncnn_cpu": True, "num_threads": 4})
+        ocr._slow_threshold = 0.0  # 强制触发带 Det/Rec 分项的慢速告警
+        assert calls == [True, False]
+        assert ocr._resolved_mode == OCR_MODE_NCNN_CPU
+        assert ocr._resolved_mode != OCR_MODE_NCNN_GPU
+
+        res = ocr.run(np.zeros((200, 320, 3), dtype=np.uint8))
+        assert res[0]["txt"] == "测试"
+        assert ocr.ocr_det_count == 1
+        assert ocr.ocr_rec_count == 1
+        assert ocr.ocr_rec_boxes == 3
+        warn_msgs = [str(args[0]) for args, _ in logger.warning.call_args_list]
+        assert any("Det=" in msg and "Rec=" in msg and "/3框" in msg for msg in warn_msgs)
+
+    def test_bundled_yolo_ncnn_models_exist(self):
+        yolo_dir = ROOT / "Android/app/src/main/yolo-models"
+        for stem in ("divergent", "skip"):
+            assert (yolo_dir / f"{stem}.ncnn.param").is_file()
+            assert (yolo_dir / f"{stem}.ncnn.bin").is_file()

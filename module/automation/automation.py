@@ -1,3 +1,4 @@
+import os
 import sys
 import threading
 import time
@@ -83,19 +84,25 @@ class Automation(metaclass=SingletonMeta):
         self._stats_lock = threading.Lock()
         self.template_match_time = 0.0
         self.template_match_count = 0
+        self.yolo_time = 0.0
+        self.yolo_count = 0
         self._debug_overlay = None
         self._debug_initialized = False
 
     def reset_match_stats(self):
-        """重置模板匹配耗时与次数统计。"""
+        """重置模板匹配与 YOLO 耗时和次数统计。"""
         lock = getattr(self, "_stats_lock", None)
         if lock is None:
             self.template_match_time = 0.0
             self.template_match_count = 0
+            self.yolo_time = 0.0
+            self.yolo_count = 0
             return
         with lock:
             self.template_match_time = 0.0
             self.template_match_count = 0
+            self.yolo_time = 0.0
+            self.yolo_count = 0
 
     def _record_template_match(self, elapsed: float):
         lock = getattr(self, "_stats_lock", None)
@@ -723,11 +730,48 @@ class Automation(metaclass=SingletonMeta):
                         int((y + bh) / scale_factor) + self.screenshot_pos[1] * (not relative))
         return top_left, bottom_right
 
+    def _is_android_runtime(self):
+        return sys.platform == "android" or hasattr(sys, "getandroidapilevel")
+
+    def _get_android_inference_backend(self):
+        from module.ocr.ncnn_engine import normalize_android_inference_backend
+        return normalize_android_inference_backend(getattr(cfg, "android_inference_backend", None))
+
+    def _try_build_android_ncnn_yolo(self, model_path, backend):
+        from module.ocr.ncnn_engine import (
+            ANDROID_INFERENCE_BACKEND_NCNN_CPU,
+            ANDROID_INFERENCE_BACKEND_NCNN_GPU,
+            build_ncnn_yolo_session,
+            resolve_yolo_ncnn_paths,
+        )
+        if backend not in (ANDROID_INFERENCE_BACKEND_NCNN_GPU, ANDROID_INFERENCE_BACKEND_NCNN_CPU):
+            return None
+        if resolve_yolo_ncnn_paths(model_path) is None:
+            return None
+
+        attempts = [True, False] if backend == ANDROID_INFERENCE_BACKEND_NCNN_GPU else [False]
+        for use_vulkan in attempts:
+            label = "NCNN GPU(Vulkan)" if use_vulkan else "NCNN CPU"
+            try:
+                session = build_ncnn_yolo_session(model_path, use_vulkan=use_vulkan)
+                dev_info = f" [{session.device_name}]" if session.device_name else ""
+                self.logger.info(f"YOLO 模型 {os.path.basename(model_path)} 已加载（{session.backend_name}{dev_info}）")
+                return session
+            except Exception as exc:
+                self.logger.warning(f"YOLO {label} 初始化失败（{os.path.basename(model_path)}），尝试降级：{exc}")
+        return None
+
     def _get_yolo_session(self, model_path):
-        """获取或创建YOLO ONNX推理会话（带缓存）。"""
+        """获取或创建YOLO推理会话（带缓存；Android 端按配置优先使用 NCNN GPU/CPU 并自动回退 ORT）。"""
         if not hasattr(self, '_yolo_sessions'):
             self._yolo_sessions = {}
         if model_path not in self._yolo_sessions:
+            if self._is_android_runtime():
+                backend = self._get_android_inference_backend()
+                ncnn_session = self._try_build_android_ncnn_yolo(model_path, backend)
+                if ncnn_session is not None:
+                    self._yolo_sessions[model_path] = ncnn_session
+                    return ncnn_session
             import onnxruntime as ort
             # providers = ort.get_available_providers()
             preferred = []
@@ -735,18 +779,37 @@ class Automation(metaclass=SingletonMeta):
             #     preferred.append("DmlExecutionProvider")
             preferred.append("CPUExecutionProvider")
             kwargs = {"providers": preferred}
-            if sys.platform == "android" or hasattr(sys, "getandroidapilevel"):
+            if self._is_android_runtime():
                 sess_options = ort.SessionOptions()
                 sess_options.intra_op_num_threads = 2
                 sess_options.inter_op_num_threads = 1
                 kwargs["sess_options"] = sess_options
+                self.logger.info(f"YOLO 模型 {os.path.basename(model_path)} 已加载（onnx_cpu）")
             self._yolo_sessions[model_path] = ort.InferenceSession(model_path, **kwargs)
         return self._yolo_sessions[model_path]
 
+    def _record_yolo_timing(self, model_path, session, elapsed):
+        self.yolo_count = getattr(self, "yolo_count", 0) + 1
+        self.yolo_time = getattr(self, "yolo_time", 0.0) + elapsed
+        backend = getattr(session, "backend_name", "onnx_cpu")
+        if self._is_android_runtime() and (self.yolo_count <= 3 or self.yolo_count % 20 == 0 or elapsed >= 2.0):
+            self.logger.info(
+                f"YOLO 耗时采样（{os.path.basename(model_path)}，第 {self.yolo_count} 次，引擎={backend}）：{elapsed:.2f}s"
+            )
+        else:
+            self.logger.debug(f"YOLO 推理耗时（{os.path.basename(model_path)}，引擎={backend}）：{elapsed:.3f}s")
+
     def clear_yolo_sessions(self):
-        """释放已缓存的 YOLO ONNX 会话，避免安卓端任务结束后常驻内存。"""
+        """释放已缓存的 YOLO 推理会话，避免安卓端任务结束后常驻内存。"""
         sessions = getattr(self, "_yolo_sessions", None)
         if isinstance(sessions, dict):
+            for session in sessions.values():
+                close_fn = getattr(session, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
             sessions.clear()
 
     def _normalize_yolo_input_size(self, input_size):
@@ -867,7 +930,9 @@ class Automation(metaclass=SingletonMeta):
             input_tensor, scale = self._yolo_preprocess(img, input_size)
 
             input_name = session.get_inputs()[0].name
+            yolo_started = time.monotonic()
             outputs = session.run(None, {input_name: input_tensor})
+            self._record_yolo_timing(model_path, session, time.monotonic() - yolo_started)
             preds = outputs[0][0]
 
             results = self._yolo_postprocess(preds, scale, names, target_class, threshold)
@@ -901,7 +966,9 @@ class Automation(metaclass=SingletonMeta):
             input_tensor, scale = self._yolo_preprocess(img, input_size)
 
             input_name = session.get_inputs()[0].name
+            yolo_started = time.monotonic()
             outputs = session.run(None, {input_name: input_tensor})
+            self._record_yolo_timing(model_path, session, time.monotonic() - yolo_started)
             preds = outputs[0][0]
 
             results = self._yolo_postprocess(preds, scale, names, target_class, threshold)
