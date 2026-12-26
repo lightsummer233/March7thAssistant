@@ -29,6 +29,35 @@ def ncnnVulkanDir = providers.gradleProperty('m7a.ncnnVulkanDir')
     .getOrElse(file('build/ncnn-vulkan/ncnn-20261020-android-vulkan').absolutePath)
 def shizukuVersion = '13.1.5'
 def repo = rootProject.file('..')
+
+def signingPropsFile = rootProject.file('signing.properties')
+def releaseSigningProps = null
+if (signingPropsFile.isFile()) {
+    def props = new Properties()
+    signingPropsFile.withReader('UTF-8') { props.load(it) }
+    def keystorePath = (props.getProperty('KEYSTORE_FILE') ?: '').trim()
+    def keystorePassword = props.getProperty('KEYSTORE_PASSWORD') ?: ''
+    def keyAliasValue = (props.getProperty('KEY_ALIAS') ?: '').trim()
+    def keyPasswordValue = props.getProperty('KEY_PASSWORD') ?: ''
+    def missingKeys = []
+    if (keystorePath.isEmpty()) missingKeys << 'KEYSTORE_FILE'
+    if (keystorePassword.isEmpty()) missingKeys << 'KEYSTORE_PASSWORD'
+    if (keyAliasValue.isEmpty()) missingKeys << 'KEY_ALIAS'
+    if (keyPasswordValue.isEmpty()) missingKeys << 'KEY_PASSWORD'
+    if (!missingKeys.isEmpty()) {
+        throw new GradleException("signing.properties 缺少必填项：${missingKeys.join(', ')}")
+    }
+    def keystoreFile = rootProject.file(keystorePath)
+    if (!keystoreFile.isFile()) {
+        throw new GradleException("signing.properties 指定的密钥库不存在：${keystoreFile}")
+    }
+    releaseSigningProps = [
+        storeFile    : keystoreFile,
+        storePassword: keystorePassword,
+        keyAlias     : keyAliasValue,
+        keyPassword  : keyPasswordValue,
+    ]
+}
 layout.buildDirectory.set(layout.projectDirectory.dir("build/$abi"))
 def generatedAssets = layout.buildDirectory.dir('generated/project-assets')
 def demoUpdateAssets = layout.buildDirectory.dir('generated/demo-update-assets')
@@ -75,11 +104,24 @@ android {
         buildConfig = true
         compose = true
     }
+    signingConfigs {
+        if (releaseSigningProps != null) {
+            release {
+                storeFile = releaseSigningProps.storeFile
+                storePassword = releaseSigningProps.storePassword
+                keyAlias = releaseSigningProps.keyAlias
+                keyPassword = releaseSigningProps.keyPassword
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled = true
             shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (releaseSigningProps != null) {
+                signingConfig = signingConfigs.release
+            }
         }
     }
     sourceSets.main.assets.srcDir(generatedAssets.get().asFile)

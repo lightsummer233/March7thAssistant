@@ -1,6 +1,8 @@
 /.gradle/
 /.kotlin/
 /local.properties
+/signing.properties
+/key.jks
 build/
 .cxx/
 *.iml
