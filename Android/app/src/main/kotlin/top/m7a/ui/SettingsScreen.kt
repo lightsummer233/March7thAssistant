@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import top.m7a.CatalogItem
+import top.m7a.InferenceBackend
 import top.m7a.R
 import top.m7a.RunMode
 import top.m7a.TaskConfig
@@ -182,6 +183,7 @@ internal fun SettingsScreen(
     val telemetryTitle = tr(R.string.settings_telemetry)
     var telemetryInfo by rememberSaveable { mutableStateOf(false) }
     var queuePicker by rememberSaveable { mutableStateOf(false) }
+    var backendPicker by rememberSaveable { mutableStateOf(false) }
     var paidConfirm by rememberSaveable { mutableStateOf(false) }
     var compatOffConfirm by rememberSaveable { mutableStateOf(false) }
     val config = state.config
@@ -292,6 +294,18 @@ internal fun SettingsScreen(
                     onClick = { navigator.open(SubPage.STATUS) },
                 )
             }
+        }
+
+        SectionLabel(tr(R.string.settings_inference))
+        PanelCard(padding = PaddingValues(0.dp)) {
+            SettingRow(
+                tr(R.string.inference_backend),
+                icon = M7Icons.Bolt,
+                value = tr(inferenceBackendLabelRes(config.inferenceBackend)),
+                summary = tr(inferenceBackendSummaryRes(config.inferenceBackend)),
+                enabled = !state.busy,
+                onClick = { backendPicker = true },
+            )
         }
 
         SectionLabel(tr(R.string.settings_appearance))
@@ -410,6 +424,27 @@ internal fun SettingsScreen(
             searchable = false,
         )
     }
+    if (backendPicker) {
+        ChoiceDialog(
+            tr(R.string.inference_backend),
+            InferenceBackend.entries.map { backend ->
+                CatalogItem(
+                    id = backend.name,
+                    title = tr(inferenceBackendLabelRes(backend)),
+                    detail = tr(inferenceBackendSummaryRes(backend)),
+                )
+            },
+            config.inferenceBackend.name,
+            onSelect = { id ->
+                InferenceBackend.entries.firstOrNull { it.name == id }?.let { chosen ->
+                    actions.updateConfig(config.copy(inferenceBackend = chosen))
+                }
+                backendPicker = false
+            },
+            onDismiss = { backendPicker = false },
+            searchable = false,
+        )
+    }
     if (paidConfirm) {
         ConfirmDialog(
             tr(R.string.cloud_paid_confirm_title), tr(R.string.cloud_paid_confirm_body),
@@ -456,3 +491,17 @@ internal fun cloudQueueSummaryRes(minutes: Int): Int =
 private fun cloudQueueValue(minutes: Int): String =
     if (minutes == TaskConfig.UNLIMITED_QUEUE_MINUTES) tr(R.string.cloud_queue_unlimited)
     else tr(R.string.minutes_value, minutes)
+
+@StringRes
+internal fun inferenceBackendLabelRes(backend: InferenceBackend): Int = when (backend) {
+    InferenceBackend.NCNN_GPU -> R.string.inference_backend_ncnn_gpu
+    InferenceBackend.NCNN_CPU -> R.string.inference_backend_ncnn_cpu
+    InferenceBackend.ONNX_CPU -> R.string.inference_backend_onnx_cpu
+}
+
+@StringRes
+internal fun inferenceBackendSummaryRes(backend: InferenceBackend): Int = when (backend) {
+    InferenceBackend.NCNN_GPU -> R.string.inference_backend_ncnn_gpu_summary
+    InferenceBackend.NCNN_CPU -> R.string.inference_backend_ncnn_cpu_summary
+    InferenceBackend.ONNX_CPU -> R.string.inference_backend_onnx_cpu_summary
+}

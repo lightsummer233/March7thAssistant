@@ -1395,6 +1395,14 @@
     <string name="web_compatible_mode_summary">强制使用兼容性更好的视频解码，减少卡顿、黑屏和加载失败。建议保持开启。</string>
     <string name="web_compatible_mode_off_title">确定要关闭兼容模式吗？</string>
     <string name="web_compatible_mode_off_body">关闭后，云·星穹铁道会改用默认的视频解码方式，在部分手机上容易出现掉帧、黑屏或加载失败弹窗，导致任务中断。只有确认这台手机能稳定运行时再关闭。</string>
+    <string name="settings_inference">推理与性能</string>
+    <string name="inference_backend">推理后端</string>
+    <string name="inference_backend_ncnn_gpu">NCNN GPU（Vulkan）</string>
+    <string name="inference_backend_ncnn_gpu_summary">使用 Vulkan GPU 加速 OCR 与 YOLO 推理；异常时自动回退到 CPU。</string>
+    <string name="inference_backend_ncnn_cpu">NCNN CPU</string>
+    <string name="inference_backend_ncnn_cpu_summary">使用纯 CPU 跑 NCNN（FP32），不占用 GPU，兼容性最高。</string>
+    <string name="inference_backend_onnx_cpu">ONNXRuntime CPU</string>
+    <string name="inference_backend_onnx_cpu_summary">使用 ONNXRuntime 纯 CPU 推理，用于排查异常或对比耗时。</string>
     <string name="enable_compatible_mode_start">开启兼容模式并开始</string>
     <string name="enable_compatible_mode">开启兼容模式</string>
     <string name="cloud_mobile_data_web_summary">关闭时，手机用移动数据就不开始，运行中切到移动数据也会停止本轮；打开后照常用流量玩。</string>

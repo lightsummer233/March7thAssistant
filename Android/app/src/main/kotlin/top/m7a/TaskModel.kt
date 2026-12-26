@@ -99,6 +99,13 @@ enum class StepStatus { PENDING, RUNNING, DONE, FAILED, STOPPED, DISABLED }
 /** 培养目标的识别方案，value 是共享配置 build_target_scheme 的取值。 */
 enum class BuildTargetScheme(val value: String) { INSTANCE("instance"), DROP("drop") }
 
+/** Android 端模型推理后端，value 对应共享配置 android_inference_backend。 */
+enum class InferenceBackend(val value: String) {
+    NCNN_GPU("ncnn_gpu"),
+    NCNN_CPU("ncnn_cpu"),
+    ONNX_CPU("onnx_cpu"),
+}
+
 /** 逐光捡金与回忆一编队成员：key 为 character_names.json 的英文键，technique 为秘技次数（-1 表示最后放秘技并普攻）。 */
 data class ChallengeMember(val key: String, val technique: Int = 0)
 
@@ -180,6 +187,8 @@ data class TaskConfig(
     val cloudMobileData: Boolean = false,
     /** 网页版默认开启兼容模式（强制 H264 解码），规避部分设备 HEVC 渲染失败。 */
     val cloudCompatibleMode: Boolean = true,
+    /** Android 端 OCR 与 YOLO 推理后端，默认使用 NCNN Vulkan GPU（异常自动回退 CPU）。 */
+    val inferenceBackend: InferenceBackend = InferenceBackend.NCNN_GPU,
     val powerEnable: Boolean = true,
     val powerPlan: List<PlanItem> = emptyList(),
     val planKeep: Boolean = false,
@@ -555,6 +564,7 @@ fun TaskConfig.toSettings(catalog: Catalog): Map<String, Any> = linkedMapOf(
     "cloud_game_max_queue_time" to cloudQueueMinutes,
     "cloud_game_use_mobile_data" to cloudMobileData,
     "cloud_game_compatible_mode" to cloudCompatibleMode,
+    "android_inference_backend" to inferenceBackend.value,
     "activity_enable" to activityEnable,
     "activity_dailycheckin_enable" to activityDailyCheckin,
     "activity_gardenofplenty_enable" to activityGardenOfPlenty,
@@ -628,6 +638,7 @@ fun TaskConfig.encode(): String = Json.encode(
         "cloudQueueMinutes" to cloudQueueMinutes,
         "cloudMobileData" to cloudMobileData,
         "cloudCompatibleMode" to cloudCompatibleMode,
+        "inferenceBackend" to inferenceBackend.name,
         "powerEnable" to powerEnable,
         "powerPlan" to powerPlan.map { listOf(it.type.name, it.name, it.count) },
         "planKeep" to planKeep,
@@ -832,6 +843,9 @@ internal fun decodeStoredConfig(text: String): TaskConfig? {
         cloudQueueMinutes = number("cloudQueueMinutes", 0..TaskConfig.MAX_QUEUE_MINUTES, default.cloudQueueMinutes),
         cloudMobileData = flag("cloudMobileData", default.cloudMobileData),
         cloudCompatibleMode = flag("cloudCompatibleMode", default.cloudCompatibleMode),
+        inferenceBackend = InferenceBackend.entries.firstOrNull {
+            it.name == root["inferenceBackend"] || it.value == root["inferenceBackend"]
+        } ?: default.inferenceBackend,
         powerEnable = flag("powerEnable", default.powerEnable),
         powerPlan = plan,
         planKeep = flag("planKeep", default.planKeep),

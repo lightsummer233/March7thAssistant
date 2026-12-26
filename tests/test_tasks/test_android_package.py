@@ -58,6 +58,15 @@ def packaged_project(tmp_path):
             for source in ocr_models_dir.glob(pattern):
                 if source.is_file():
                     shutil.copy2(source, target_ocr_dir / source.name)
+
+    yolo_models_dir = ROOT / "Android/app/src/main/yolo-models"
+    if yolo_models_dir.is_dir():
+        target_yolo_dir = workspace / "assets/model"
+        target_yolo_dir.mkdir(parents=True, exist_ok=True)
+        for pattern in ("*.ncnn.param", "*.ncnn.bin"):
+            for source in yolo_models_dir.glob(pattern):
+                if source.is_file():
+                    shutil.copy2(source, target_yolo_dir / source.name)
     return workspace
 
 

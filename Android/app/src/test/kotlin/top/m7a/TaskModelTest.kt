@@ -91,6 +91,7 @@ class TaskModelTest {
         "cloud_game_max_queue_time" to 0,
         "cloud_game_use_mobile_data" to false,
         "cloud_game_compatible_mode" to true,
+        "android_inference_backend" to "ncnn_gpu",
         "activity_enable" to true,
         "activity_dailycheckin_enable" to true,
         "activity_gardenofplenty_enable" to false,
@@ -175,6 +176,7 @@ class TaskModelTest {
         cloudQueueMinutes = 90,
         cloudMobileData = true,
         cloudCompatibleMode = false,
+        inferenceBackend = InferenceBackend.NCNN_CPU,
         powerEnable = false,
         powerPlan = listOf(
             PlanItem(InstanceType.CRIMSON_CALYX, "支援舱段", 6),
@@ -293,7 +295,7 @@ class TaskModelTest {
         val settings = TaskConfig().toSettings(catalog)
 
         assertEquals(defaultSettings, settings)
-        assertEquals(108, settings.size)
+        assertEquals(109, settings.size)
         assertEquals("6", settings["instance_team_number"])
     }
 
@@ -355,6 +357,7 @@ class TaskModelTest {
             "cloud_game_max_queue_time" to 90,
             "cloud_game_use_mobile_data" to true,
             "cloud_game_compatible_mode" to false,
+            "android_inference_backend" to "ncnn_cpu",
             "activity_enable" to false,
             "activity_dailycheckin_enable" to false,
             "activity_gardenofplenty_enable" to true,
@@ -621,7 +624,7 @@ class TaskModelTest {
         assertEquals(webConfig, decoded)
         assertEquals(RunMode.WEBVIEW_CLOUD, decoded.runMode)
         assertTrue(decoded.isValid)
-        assertEquals(108, decoded.toSettings(catalog).size)
+        assertEquals(109, decoded.toSettings(catalog).size)
 
         // 网页版云游戏开放全部 14 项电脑版任务；ADB 触屏仅保留 4 项。
         assertEquals(14, WEBVIEW_CLOUD_TASKS.size)
@@ -641,6 +644,18 @@ class TaskModelTest {
         assertEquals(listOf("CN_USED"), webGlobal.usedCodesForCurrentServer())
         assertEquals(listOf("NEW1"), webGlobal.withFetchedCodes(listOf("CN_USED", "NEW1")).redemptionCodes)
         assertEquals(listOf("global:GL_USED"), webGlobal.withoutCurrentServerUsedCodes().usedCodes)
+    }
+
+    @Test
+    fun inferenceBackendPersistsAndDefaultsToNcnnGpu() {
+        assertEquals(InferenceBackend.NCNN_GPU, TaskConfig().inferenceBackend)
+        assertEquals(InferenceBackend.NCNN_GPU, decodeTaskConfig("""{"fuel": true}""").inferenceBackend)
+        assertEquals(InferenceBackend.NCNN_GPU, decodeTaskConfig("""{"inferenceBackend": "UNKNOWN"}""").inferenceBackend)
+        for (backend in InferenceBackend.entries) {
+            val cfg = TaskConfig(inferenceBackend = backend)
+            assertEquals(backend, decodeTaskConfig(cfg.encode()).inferenceBackend)
+            assertEquals(backend.value, cfg.toSettings(catalog)["android_inference_backend"])
+        }
     }
 
     @Test

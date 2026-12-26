@@ -150,6 +150,8 @@ SETTING_KEYS = frozenset({
     # 客户端与云游戏
     "adb_game_client", "cloud_game_use_paid_time", "cloud_game_max_queue_time", "cloud_game_use_mobile_data",
     "cloud_game_compatible_mode",
+    # 推理后端
+    "android_inference_backend",
     # 活动与每月资产（网页版 PC）
     "activity_enable", "activity_dailycheckin_enable", "activity_gardenofplenty_enable",
     "activity_gardenofplenty_instance_type", "activity_realmofthestrange_enable", "activity_planarfissure_enable",
@@ -364,24 +366,43 @@ def _log_apk_zip_diagnostics(log, error):
         log.debug(f"跳过安装包运行库完整性诊断：{diag_error}")
 
 
-def _init_android_ocr(ocr, bridge, log, workdir=None):
-    """统一初始化 Android OCR：优先使用 NCNN 纯 CPU FP32，异常或首启崩溃时自动回退 ORT。"""
+def _init_android_ocr(ocr, bridge, log, workdir=None, backend=None):
+    """统一初始化 Android OCR：按 android_inference_backend 选择 NCNN GPU / NCNN CPU / ONNXRuntime CPU。"""
+    from module.ocr.ncnn_engine import (
+        ANDROID_INFERENCE_BACKEND_NCNN_CPU,
+        ANDROID_INFERENCE_BACKEND_NCNN_GPU,
+        ANDROID_INFERENCE_BACKEND_ONNX_CPU,
+        normalize_android_inference_backend,
+    )
+
     bridge.ocrStarting()
     started = time.monotonic()
     root = str(Path(workdir).resolve() if workdir else Path.cwd().resolve())
+    selected_backend = normalize_android_inference_backend(backend)
+
+    # 进程复用时允许用户切换推理后端，每轮启动前重置上一轮的降级标记。
+    ocr._ncnn_fallback = False
+    ocr._ncnn_gpu_fallback = False
+
     ncnn_cfg = None
-    try:
-        ncnn_cfg = _ncnn_ocr_parameters(root)
-    except Exception as error:
-        bad_zip = _find_exception_in_chain(error, zipfile.BadZipFile)
-        if bad_zip is not None:
-            _log_apk_zip_diagnostics(log, bad_zip)
-            raise _ApkCorruptedError(f"安装包内置运行库损坏：{bad_zip}") from error
-        log.warning(f"未启用 NCNN OCR，将使用 ONNXRuntime(CPU)：{error}")
+    if selected_backend in (ANDROID_INFERENCE_BACKEND_NCNN_GPU, ANDROID_INFERENCE_BACKEND_NCNN_CPU):
+        try:
+            raw_ncnn_cfg = _ncnn_ocr_parameters(root)
+            if raw_ncnn_cfg:
+                ncnn_cfg = dict(raw_ncnn_cfg)
+                ncnn_cfg["use_vulkan"] = (selected_backend == ANDROID_INFERENCE_BACKEND_NCNN_GPU)
+                ncnn_cfg["fallback_to_ncnn_cpu"] = (selected_backend == ANDROID_INFERENCE_BACKEND_NCNN_GPU)
+        except Exception as error:
+            bad_zip = _find_exception_in_chain(error, zipfile.BadZipFile)
+            if bad_zip is not None:
+                _log_apk_zip_diagnostics(log, bad_zip)
+                raise _ApkCorruptedError(f"安装包内置运行库损坏：{bad_zip}") from error
+            log.warning(f"未启用 NCNN OCR，将使用 ONNXRuntime(CPU)：{error}")
 
     try:
         ocr.instance_ocr(
-            force_onnx=(ncnn_cfg is None),
+            force_cpu=(selected_backend == ANDROID_INFERENCE_BACKEND_NCNN_CPU),
+            force_onnx=(selected_backend == ANDROID_INFERENCE_BACKEND_ONNX_CPU or ncnn_cfg is None),
             runtime_params=_ocr_parameters,
             ncnn_config=ncnn_cfg,
         )
@@ -394,9 +415,14 @@ def _init_android_ocr(ocr, bridge, log, workdir=None):
     elapsed = time.monotonic() - started
     bridge.ocrReady(round(elapsed * 1000))
     resolved = getattr(ocr, "_resolved_mode", None)
+    gpu_name = getattr(ocr, "_gpu_device_name", "") or ""
     threads, thread_detail = _android_ocr_threads()
     if isinstance(resolved, str) and resolved:
-        log.info(f"OCR 运行时就绪（{resolved}，{threads} 线程，{thread_detail}），用时 {elapsed:.2f} 秒")
+        device_suffix = f"，设备={gpu_name}" if gpu_name else ""
+        requested_note = f"，配置={selected_backend}" if resolved != selected_backend else ""
+        log.info(
+            f"OCR 运行时就绪（{resolved}{device_suffix}{requested_note}，{threads} 线程，{thread_detail}），用时 {elapsed:.2f} 秒"
+        )
     else:
         log.info(f"OCR 运行时就绪，用时 {elapsed:.2f} 秒")
     return elapsed
@@ -1221,27 +1247,63 @@ def _wait_for_webcloud_game_ready(controller, screen, auto, bridge, cfg, log, *,
         _sleep_webcloud_startup(poll_interval, bridge)
 
 
+def _safe_int(obj, attr, default=0):
+    val = getattr(obj, attr, default)
+    return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+
+def _safe_float(obj, attr, default=0.0):
+    val = getattr(obj, attr, default)
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+
 def _log_webcloud_vision_stats(log, ocr, auto, controller, run_started_at):
-    """输出本轮手机端视觉识别与取帧耗时统计，便于 T4/T8 性能记录。"""
+    """输出本轮手机端视觉识别（含 Det/Rec 与 YOLO 分项）与取帧耗时统计。"""
     parts = []
     if run_started_at is not None:
         parts.append(f"总耗时 {max(0.0, time.monotonic() - run_started_at):.1f} 秒")
     if ocr is not None:
-        ocr_count = int(getattr(ocr, "ocr_count", 0) or 0)
-        ocr_time = float(getattr(ocr, "ocr_time", 0.0) or 0.0)
-        parts.append(f"OCR {ocr_count} 次共 {ocr_time:.2f} 秒")
+        ocr_count = _safe_int(ocr, "ocr_count", 0)
+        ocr_time = _safe_float(ocr, "ocr_time", 0.0)
+        det_time = _safe_float(ocr, "ocr_det_time", 0.0)
+        det_count = _safe_int(ocr, "ocr_det_count", 0)
+        rec_time = _safe_float(ocr, "ocr_rec_time", 0.0)
+        rec_boxes = _safe_int(ocr, "ocr_rec_boxes", 0)
+        mode_name = getattr(ocr, "_resolved_mode", None)
+        mode_note = f"引擎={mode_name}" if isinstance(mode_name, str) and mode_name else ""
+        if det_count > 0 or rec_boxes > 0:
+            det_avg_ms = (det_time / det_count * 1000.0) if det_count > 0 else 0.0
+            rec_avg_ms = (rec_time / rec_boxes * 1000.0) if rec_boxes > 0 else 0.0
+            detail_parts = []
+            if mode_note:
+                detail_parts.append(mode_note)
+            detail_parts.append(f"Det {det_time:.2f}s / {det_count}次 / 均{det_avg_ms:.0f}ms")
+            detail_parts.append(f"Rec {rec_time:.2f}s / {rec_boxes}框 / 均{rec_avg_ms:.1f}ms")
+            parts.append(f"OCR {ocr_count} 次共 {ocr_time:.2f} 秒（{'，'.join(detail_parts)}）")
+        elif mode_note:
+            parts.append(f"OCR {ocr_count} 次共 {ocr_time:.2f} 秒（{mode_note}）")
+        else:
+            parts.append(f"OCR {ocr_count} 次共 {ocr_time:.2f} 秒")
     if auto is not None:
-        tm_count = int(getattr(auto, "template_match_count", 0) or 0)
-        tm_time = float(getattr(auto, "template_match_time", 0.0) or 0.0)
+        yolo_count = _safe_int(auto, "yolo_count", 0)
+        yolo_time = _safe_float(auto, "yolo_time", 0.0)
+        if yolo_count > 0:
+            parts.append(f"YOLO {yolo_count} 次共 {yolo_time:.2f} 秒（均{yolo_time / yolo_count * 1000.0:.0f}ms）")
+        tm_count = _safe_int(auto, "template_match_count", 0)
+        tm_time = _safe_float(auto, "template_match_time", 0.0)
         parts.append(f"模板匹配 {tm_count} 次共 {tm_time:.2f} 秒")
     get_frame_stats = getattr(controller, "get_frame_stats", None)
     if callable(get_frame_stats):
         stats = get_frame_stats() or {}
-        f_count = int(stats.get("count", 0) or 0)
-        f_total = float(stats.get("total_s", 0.0) or 0.0)
-        p50 = float(stats.get("p50_ms", 0.0) or 0.0)
-        p95 = float(stats.get("p95_ms", 0.0) or 0.0)
-        parts.append(f"取帧 {f_count} 次共 {f_total:.2f} 秒（P50={p50:.1f}ms，P95={p95:.1f}ms）")
+        if isinstance(stats, dict):
+            f_count = stats.get("count", 0)
+            f_total = stats.get("total_s", 0.0)
+            p50 = stats.get("p50_ms", 0.0)
+            p95 = stats.get("p95_ms", 0.0)
+            if isinstance(f_count, (int, float)) and not isinstance(f_count, bool):
+                parts.append(
+                    f"取帧 {int(f_count)} 次共 {float(f_total):.2f} 秒（P50={float(p50):.1f}ms，P95={float(p95):.1f}ms）"
+                )
     if parts:
         log.info("本轮识别与取帧统计：" + "；".join(parts))
 
@@ -1302,7 +1364,7 @@ def _run_webcloud(task, settings, language, bridge, *, frames_dir=None, web_host
         from module.game import get_game_controller
         from module.ocr import ocr
 
-        _init_android_ocr(ocr, bridge, log)
+        _init_android_ocr(ocr, bridge, log, backend=values.get("android_inference_backend"))
         ocr_ready = True
 
         if bridge.isCancelled():
@@ -1373,8 +1435,11 @@ def _run_webcloud(task, settings, language, bridge, *, frames_dir=None, web_host
         if hasattr(auto, "reset_match_stats"):
             auto.reset_match_stats()
         if ocr is not None:
-            ocr.ocr_time = 0.0
-            ocr.ocr_count = 0
+            if hasattr(ocr, "reset_timing_stats"):
+                ocr.reset_timing_stats()
+            else:
+                ocr.ocr_time = 0.0
+                ocr.ocr_count = 0
         screen.reload_profile()
 
         started = time.monotonic()
@@ -1634,6 +1699,7 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
         logger.addHandler(handler)
     controller = session = ocr = restore_capture = None
     configured = ocr_ready = game_ready = keep_awake_enabled = False
+    run_started_at = time.monotonic()
     # 认不出客户端时按云·星穹铁道多遮一块。
     cloud = True
 
@@ -1683,8 +1749,10 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
         if build_target is not None:
             build_target.BuildTarget.reset()
         # 等 Python 模块可用再请 Kotlin 启动设备端服务，避免冷导入耗尽握手期限。
-        _init_android_ocr(ocr, bridge, log, workdir=workdir)
+        _init_android_ocr(ocr, bridge, log, workdir=workdir, backend=values.get("android_inference_backend"))
         ocr_ready = True
+        if hasattr(ocr, "reset_timing_stats"):
+            ocr.reset_timing_stats()
 
         port = bridge.openDevice()
         if bridge.isCancelled():
@@ -1906,6 +1974,15 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
                     restore_capture()
                 if frames_dir:
                     _save_error_frames(handler, frames_dir, ocr if ocr_ready else None, cloud, log)
+                auto_mod = sys.modules.get("module.automation")
+                auto_obj = getattr(auto_mod, "auto", None) if auto_mod is not None else None
+                if (
+                    (ocr_ready and _safe_int(ocr, "ocr_count", 0) > 0)
+                    or (auto_obj is not None and _safe_int(auto_obj, "yolo_count", 0) > 0)
+                ):
+                    _log_webcloud_vision_stats(log, ocr if ocr_ready else None, auto_obj, controller, run_started_at)
+                if auto_obj is not None and hasattr(auto_obj, "clear_yolo_sessions"):
+                    auto_obj.clear_yolo_sessions()
                 if ocr is not None:
                     ocr.exit_ocr()
             finally:
