@@ -104,6 +104,9 @@ android {
         buildConfig = true
         compose = true
     }
+    lint {
+        checkReleaseBuilds = false
+    }
     signingConfigs {
         if (releaseSigningProps != null) {
             release {

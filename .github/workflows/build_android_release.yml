@@ -18,6 +18,27 @@ on:
       - '**.md'
       - 'assets/docs/**'
       - 'assets/screenshot/**'
+      - 'app/**'
+      - 'app.py'
+      - 'main.py'
+      - 'build.py'
+      - 'updater.py'
+      - '*.spec'
+      - 'docs/**'
+      - 'website/**'
+      - 'tests/**'
+      - '3rdparty/**'
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - 'entrypoint.sh'
+      - '*.html'
+      - 'robots.txt'
+      - 'sitemap.xml'
+      - '.github/workflows/[0-9]*.yml'
+
+concurrency:
+  group: build-android-release-${{ github.ref }}-${{ inputs.abi || 'arm64-v8a' }}
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -36,11 +57,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read app version
+      - name: Read build metadata
         run: |
           app_version=$(tr -d '\r\n' < assets/config/version.txt)
           test -n "$app_version"
-          echo "APP_VERSION=$app_version" >> "$GITHUB_ENV"
+          cmake_version=$(sed -n 's/^m7a\.cmake=//p' Android/gradle.properties | tr -d '\r\n')
+          test -n "$cmake_version"
+          test -n "$ANDROID_HOME"
+          {
+            echo "APP_VERSION=$app_version"
+            echo "CMAKE_VERSION=$cmake_version"
+            echo "ANDROID_CMAKE_DIR=$ANDROID_HOME/cmake/$cmake_version"
+          } >> "$GITHUB_ENV"
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -50,9 +78,13 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
 
       - name: Setup UV
         uses: astral-sh/setup-uv@v10.4.2
+        with:
+          cache-python: true
 
       - name: Setup Python
         id: py
@@ -67,6 +99,12 @@ jobs:
           uv python install "$py_ver"
           python=$(uv python find --no-project "$py_ver")
           echo "bin=$python" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android CMake
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.ANDROID_CMAKE_DIR }}
+          key: android-cmake-${{ runner.os }}-${{ env.CMAKE_VERSION }}
 
       - name: Setup Android SDK
         working-directory: Android
@@ -106,6 +144,12 @@ jobs:
           path: Android/app/build/ncnn-vulkan
           key: ncnn-vulkan-${{ env.ABI }}-${{ hashFiles('Android/app/prepare_ncnn_vulkan.py') }}
 
+      - name: Cache CMake build config
+        uses: actions/cache@v6
+        with:
+          path: Android/app/.cxx
+          key: android-cxx-${{ env.ABI }}-${{ hashFiles('Android/gradle.properties', 'Android/app/src/main/native/CMakeLists.txt', 'Android/app/prepare_ncnn_vulkan.py') }}
+
       - name: Prepare Python wheels
         working-directory: Android
         run: |
@@ -143,7 +187,7 @@ jobs:
           for attempt in 1 2 3; do
             if ./gradlew --no-daemon --stacktrace \
                 --init-script ../.github/scripts/gradle-ci-repos.init.gradle \
-                '-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true' \
+                '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true' \
                 "${refresh[@]}" :app:assembleRelease \
                 "-Pm7a.abi=$ABI" \
                 "-Pm7a.hostPython=${{ steps.py.outputs.bin }}" 2>&1 | tee "$gradle_log"; then
